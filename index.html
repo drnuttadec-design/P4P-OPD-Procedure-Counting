@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>สรุปหัตถการแยกตามวัน + จำนวนผู้ป่วย (แก้วันเพี้ยน)</title>
+  <style>
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,"Noto Sans Thai",sans-serif;background:#f8fafc;color:#0f172a}
+    .wrap{max-width:1200px;margin:24px auto;padding:0 16px}
+    .card{background:#fff;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.08);padding:18px}
+    h1{font-size:20px;margin:0 0 8px}
+    p{margin:8px 0;color:#475569;font-size:13px;line-height:1.5}
+    .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}
+    button{border:0;border-radius:999px;padding:10px 14px;font-weight:700;font-size:13px;cursor:pointer}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    .btn-primary{background:#0284c7;color:#fff}
+    .btn-green{background:#059669;color:#fff}
+    .btn-ghost{background:#e2e8f0;color:#0f172a}
+    .status{font-size:13px;margin-top:10px}
+    .err{background:#fee2e2;color:#991b1b;border-radius:12px;padding:10px 12px;white-space:pre-wrap}
+    .ok{background:#dcfce7;color:#166534;border-radius:12px;padding:10px 12px;white-space:pre-wrap}
+    .table-wrap{margin-top:14px;border:1px solid #e2e8f0;border-radius:12px;overflow:auto;max-height:70vh}
+    table{border-collapse:collapse;width:100%;font-size:12px}
+    thead{position:sticky;top:0;background:#e0f2fe;z-index:5}
+    th,td{border:1px solid #e2e8f0;padding:6px 8px}
+    th{text-align:center;white-space:nowrap}
+    td:first-child,th:first-child{text-align:left;white-space:nowrap}
+    tr:nth-child(even){background:#f8fafc}
+    tr.patient-row{background:#fef3c7!important;font-weight:800}
+    .footer{margin-top:10px;font-size:12px;color:#64748b}
+    code{background:#f1f5f9;padding:2px 6px;border-radius:8px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>สรุปหัตถการแยกตามวัน + จำนวนผู้ป่วย (เวอร์ชันแก้ “วันเลื่อน”)</h1>
+      <p>
+        เวอร์ชันนี้แก้ปัญหา “วันในผลลัพธ์ไม่ตรงกับไฟล์ต้นฉบับ” ที่มักเกิดจากการแปลงวันเป็น UTC (เช่น <code>toISOString()</code>)
+        โดยจะฟอร์แมตวันที่แบบ <b>Local</b> เสมอ (YYYY-MM-DD) และรองรับวันที่แบบ Excel serial number
+      </p>
+
+      <div class="row">
+        <input id="fileInput" type="file" accept=".xlsx,.xls" />
+        <button id="processBtn" class="btn-primary" disabled>ประมวลผล</button>
+        <button id="downloadBtn" class="btn-green" disabled>ดาวน์โหลด Excel สรุป</button>
+        <button id="resetBtn" class="btn-ghost">ล้างผลลัพธ์</button>
+      </div>
+
+      <div id="status" class="status"></div>
+
+      <div id="tableWrap" class="table-wrap" style="display:none;">
+        <table id="resultTable"></table>
+      </div>
+
+      <div class="footer">
+        ต้องมีคอลัมน์อย่างน้อย: <code>วันที่มา</code>, <code>HN</code>, <code>รายการหัตถการ</code>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script>
+    function pad2(n){return String(n).padStart(2,'0');}
+    function formatLocalDateYYYYMMDD(d){
+      return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate());
+    }
+    function normalizeKey(s){return String(s||'').replace(/\s+/g,'').toLowerCase();}
+    function findColumnKey(rowObj, candidates){
+      const keys = Object.keys(rowObj||{});
+      const normMap = new Map(keys.map(k=>[normalizeKey(k),k]));
+      for(const c of candidates){
+        const hit = normMap.get(normalizeKey(c));
+        if(hit) return hit;
+      }
+      for(const k of keys){
+        const nk = normalizeKey(k);
+        for(const c of candidates){
+          if(nk.includes(normalizeKey(c))) return k;
+        }
+      }
+      return null;
+    }
+
+    function parseExcelDate(v){
+      if(v===null||v===undefined||v==='') return null;
+
+      if(v instanceof Date && !isNaN(v.getTime())) return v;
+
+      if(typeof v === 'number'){
+        const parsed = XLSX.SSF.parse_date_code(v);
+        if(!parsed) return null;
+        return new Date(parsed.y, parsed.m-1, parsed.d, parsed.H||0, parsed.M||0, parsed.S||0);
+      }
+
+      if(typeof v === 'string'){
+        const s = v.trim();
+
+        const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+        if(iso){
+          const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+          const hh = iso[4] ? Number(iso[4]) : 0;
+          const mm = iso[5] ? Number(iso[5]) : 0;
+          const ss = iso[6] ? Number(iso[6]) : 0;
+          const dt = new Date(y, m-1, d, hh, mm, ss);
+          if(!isNaN(dt.getTime())) return dt;
+        }
+
+        const dm = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+        if(dm){
+          const dd = Number(dm[1]), mm = Number(dm[2]), yy = Number(dm[3]);
+          const dt = new Date(yy, mm-1, dd);
+          if(!isNaN(dt.getTime())) return dt;
+        }
+
+        const dt = new Date(s);
+        if(!isNaN(dt.getTime())) return dt;
+      }
+      return null;
+    }
+
+    const fileInput  = document.getElementById('fileInput');
+    const processBtn = document.getElementById('processBtn');
+    const downloadBtn= document.getElementById('downloadBtn');
+    const resetBtn   = document.getElementById('resetBtn');
+    const statusDiv  = document.getElementById('status');
+    const tableWrap  = document.getElementById('tableWrap');
+    const resultTable= document.getElementById('resultTable');
+
+    let currentSummary = null;
+
+    function escapeHtml(str){
+      return String(str).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+    function setStatus(type,msg){
+      if(!msg){ statusDiv.innerHTML=''; return; }
+      statusDiv.innerHTML = '<div class="'+(type==='error'?'err':'ok')+'">'+escapeHtml(msg)+'</div>';
+    }
+    function clearAll(){
+      currentSummary=null;
+      downloadBtn.disabled=true;
+      tableWrap.style.display='none';
+      resultTable.innerHTML='';
+      setStatus('', '');
+      fileInput.value='';
+      processBtn.disabled=true;
+    }
+
+    fileInput.addEventListener('change',()=>{
+      currentSummary=null;
+      downloadBtn.disabled=true;
+      tableWrap.style.display='none';
+      resultTable.innerHTML='';
+      setStatus('', '');
+      processBtn.disabled = !(fileInput.files && fileInput.files.length);
+    });
+    resetBtn.addEventListener('click', clearAll);
+
+    processBtn.addEventListener('click', async ()=>{
+      const f = fileInput.files && fileInput.files[0];
+      if(!f){ setStatus('error','กรุณาเลือกไฟล์ก่อน'); return; }
+
+      processBtn.disabled=true;
+      downloadBtn.disabled=true;
+      setStatus('', 'กำลังประมวลผล...');
+
+      try{
+        const buf = await f.arrayBuffer();
+        const wb = XLSX.read(buf, { type:'array', cellDates:true });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { defval:'', raw:true });
+
+        if(!rows.length){ setStatus('error','ไฟล์ว่าง หรืออ่านข้อมูลไม่สำเร็จ'); return; }
+
+        const sample = rows[0];
+        const dateKey = findColumnKey(sample, ['วันที่มา','วันทีมา','Date','VisitDate']);
+        const hnKey   = findColumnKey(sample, ['HN','hn','Hn']);
+        const procKey = findColumnKey(sample, ['รายการหัตถการ','หัตถการ','Procedure','รายการ']);
+
+        if(!dateKey || !hnKey || !procKey){
+          setStatus('error',
+            'หาคอลัมน์จำเป็นไม่เจอ (ต้องมี: วันที่มา, HN, รายการหัตถการ)\n' +
+            'คอลัมน์ที่พบ: ' + Object.keys(sample).join(', ')
+          );
+          return;
+        }
+
+        const summaryMap = new Map();
+        const patientByDate = new Map();
+
+        for(const r of rows){
+          const d = parseExcelDate(r[dateKey]);
+          const hn = r[hnKey];
+          const procRaw = r[procKey];
+
+          if(!d) continue;
+          if(hn===null||hn===undefined||String(hn).trim()==='') continue;
+
+          const dateStr = formatLocalDateYYYYMMDD(d);
+
+          if(!patientByDate.has(dateStr)) patientByDate.set(dateStr, new Set());
+          patientByDate.get(dateStr).add(String(hn).trim());
+
+          const parts = String(procRaw||'')
+            .split(/[,，;]+/)
+            .map(s=>s.trim())
+            .filter(Boolean);
+
+          const finalParts = parts.length ? parts : ['ไม่ระบุ'];
+
+          for(const p of finalParts){
+            if(!summaryMap.has(p)) summaryMap.set(p, new Map());
+            const m = summaryMap.get(p);
+            m.set(dateStr, (m.get(dateStr)||0)+1);
+          }
+        }
+
+        const dateSet = new Set();
+        for(const m of summaryMap.values()) for(const d of m.keys()) dateSet.add(d);
+        for(const d of patientByDate.keys()) dateSet.add(d);
+
+        const allDates = Array.from(dateSet).sort();
+        const procedures = Array.from(summaryMap.keys()).sort((a,b)=>a.localeCompare(b,'th'));
+
+        const outRows = procedures.map(proc=>{
+          const m = summaryMap.get(proc);
+          return { procedure: proc, counts: allDates.map(d=>m.get(d)||0) };
+        });
+        outRows.push({ procedure: 'จำนวนผู้ป่วยทั้งหมด', counts: allDates.map(d => (patientByDate.get(d)?.size || 0)) });
+
+        currentSummary = { dates: allDates, rows: outRows };
+
+        renderTable(currentSummary);
+        downloadBtn.disabled=false;
+        setStatus('ok', `สำเร็จ! วันที่ทั้งหมด ${allDates.length} วัน | หัตถการ ${procedures.length} รายการ`);
+      }catch(e){
+        console.error(e);
+        setStatus('error','เกิดข้อผิดพลาดในการอ่าน/ประมวลผลไฟล์');
+      }finally{
+        processBtn.disabled = !(fileInput.files && fileInput.files.length);
+      }
+    });
+
+    function renderTable(summary){
+      const { dates, rows } = summary;
+      const thead = document.createElement('thead');
+      const trh = document.createElement('tr');
+
+      const th0 = document.createElement('th');
+      th0.textContent='รายการหัตถการ';
+      trh.appendChild(th0);
+
+      for(const d of dates){
+        const th = document.createElement('th');
+        th.textContent=d;
+        trh.appendChild(th);
+      }
+      thead.appendChild(trh);
+
+      const tbody = document.createElement('tbody');
+      rows.forEach((r)=>{
+        const tr = document.createElement('tr');
+        if(r.procedure==='จำนวนผู้ป่วยทั้งหมด') tr.className='patient-row';
+
+        const td0 = document.createElement('td');
+        td0.textContent=r.procedure;
+        tr.appendChild(td0);
+
+        r.counts.forEach(c=>{
+          const td = document.createElement('td');
+          td.style.textAlign='center';
+          td.textContent = c ? String(c) : '';
+          tr.appendChild(td);
+        });
+
+        tbody.appendChild(tr);
+      });
+
+      resultTable.innerHTML='';
+      resultTable.appendChild(thead);
+      resultTable.appendChild(tbody);
+      tableWrap.style.display='block';
+    }
+
+    downloadBtn.addEventListener('click', ()=>{
+      if(!currentSummary) return;
+
+      const aoa = [
+        ['รายการหัตถการ', ...currentSummary.dates],
+        ...currentSummary.rows.map(r => [r.procedure, ...r.counts])
+      ];
+
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Summary');
+      XLSX.writeFile(wb, 'สรุปหัตถการและจำนวนผู้ป่วย.xlsx');
+    });
+  </script>
+</body>
+</html>
